@@ -6,6 +6,7 @@
 <title>Gentofte Nights</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,600;0,9..144,700;1,9..144,500&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
   :root{
     --bg:#FBF7FB;
@@ -284,6 +285,7 @@
       <h1>Gentofte Nights</h1>
       <span class="sub">18+ · LUKKET NETVÆRK</span>
     </div>
+    <div id="cloud-status" class="badge warn" title="Status for fælles skylagring">Forbinder til skyen…</div>
     <nav class="tabs">
       <button class="tab-btn active" data-view="guest">Stammen</button>
       <button class="tab-btn" data-view="venue">For værter</button>
@@ -608,108 +610,177 @@ let knownVenues = [
   {name:"Klub 1900", status:"forstegang"},
 ];
 
-/* ---------------- persistent storage for group names ---------------- */
+/* ---------------- Supabase cloud sync ----------------
+   1) Create a Supabase project.
+   2) Run the SQL file supplied together with this HTML file.
+   3) Paste Project URL and anon public key below.
+*/
+const SUPABASE_URL = https://vvwiwxdcchlwsggbplpi.supabase.co;
+const SUPABASE_ANON_KEY = sb_publishable_q6X9UNTAwyflLnXtOdgbmQ_eFNBvTeC;
+const CLOUD_ROW_ID = "main";
+const CLOUD_TABLE = "gentofte_nights_state";
+
+let supabaseClient = null;
+let cloudEnabled = false;
+let applyingRemoteState = false;
 let saveGroupsTimeout = null;
 let saveEventsTimeout = null;
 
-/* generic persistence: use Claude's artifact storage when available (window.storage),
-   otherwise fall back to plain browser localStorage — needed when this file is opened
-   directly as a standalone HTML page outside the Claude preview sandbox. */
-async function storageGet(key){
+function setCloudStatus(text, kind="warn"){
+  const el = document.getElementById('cloud-status');
+  if(!el) return;
+  el.textContent = text;
+  el.className = `badge ${kind}`;
+}
+
+function hasSupabaseConfig(){
+  return SUPABASE_URL.startsWith('https://') &&
+    !SUPABASE_URL.includes('PASTE_') &&
+    SUPABASE_ANON_KEY.length > 40 &&
+    !SUPABASE_ANON_KEY.includes('PASTE_');
+}
+
+function getSharedState(){
+  return {events, venueSubmissions, nextId, members, nextMemberId, venueTypes, knownVenues, eventIdeas, groups};
+}
+
+function applySharedState(saved){
+  if(!saved || typeof saved !== 'object') return;
+  applyingRemoteState = true;
+  if(Array.isArray(saved.events)) events = saved.events;
+  if(Array.isArray(saved.venueSubmissions)) venueSubmissions = saved.venueSubmissions;
+  if(typeof saved.nextId === 'number') nextId = saved.nextId;
+  if(Array.isArray(saved.members) && saved.members.length) members = saved.members;
+  if(typeof saved.nextMemberId === 'number') nextMemberId = saved.nextMemberId;
+  if(Array.isArray(saved.venueTypes) && saved.venueTypes.length) venueTypes = saved.venueTypes;
+  ["Café","Udendørs"].forEach(t=>{ if(!venueTypes.includes(t)) venueTypes.push(t); });
+  if(Array.isArray(saved.knownVenues)) knownVenues = saved.knownVenues;
+  if(Array.isArray(saved.eventIdeas)) eventIdeas = saved.eventIdeas;
+  if(Array.isArray(saved.groups) && saved.groups.length===4) groups = saved.groups;
+  restoreLocalSession();
+  applyingRemoteState = false;
+}
+
+function renderAll(){
+  renderVenueTypeSelect();
+  renderVenueTypesList();
+  renderKnownVenues();
+  renderCalendar();
+  renderEvents();
+  renderVenueSubmissions();
+  renderAdminEvents();
+  renderApprovedEventsAdmin();
+  renderEventIdeas();
+  renderGroupCards();
+  renderAdminMembers();
+  renderAdminStats();
+  renderPendingMembersList();
+  renderApprovedMembersList();
+  renderLoginState();
+}
+
+function saveLocalFallback(){
+  try{ localStorage.setItem('gentofteNights_appState', JSON.stringify(getSharedState())); }catch(e){}
+}
+
+function loadLocalFallback(){
   try{
-    if(window.storage){
-      const r = await window.storage.get(key, false);
-      return r ? r.value : null;
+    const raw = localStorage.getItem('gentofteNights_appState');
+    if(raw) applySharedState(JSON.parse(raw));
+  }catch(e){}
+}
+
+async function initCloud(){
+  if(!hasSupabaseConfig() || !window.supabase){
+    cloudEnabled = false;
+    setCloudStatus('Kun gemt på denne enhed', 'warn');
+    return false;
+  }
+  try{
+    supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    const {data, error} = await supabaseClient.from(CLOUD_TABLE).select('state').eq('id', CLOUD_ROW_ID).maybeSingle();
+    if(error) throw error;
+    if(data && data.state){
+      applySharedState(data.state);
+    }else{
+      const {error: insertError} = await supabaseClient.from(CLOUD_TABLE).insert({id:CLOUD_ROW_ID, state:getSharedState()});
+      if(insertError) throw insertError;
     }
-  }catch(e){ /* key not found via window.storage — fall through */ }
-  try{
-    return localStorage.getItem('gentofteNights_'+key);
-  }catch(e){
-    return null;
+    cloudEnabled = true;
+    setCloudStatus('Synkroniseret i skyen', 'ok');
+    supabaseClient.channel('gentofte-nights-live')
+      .on('postgres_changes', {event:'UPDATE', schema:'public', table:CLOUD_TABLE, filter:`id=eq.${CLOUD_ROW_ID}`}, payload=>{
+        if(payload.new && payload.new.state){
+          applySharedState(payload.new.state);
+          saveLocalFallback();
+          renderAll();
+          setCloudStatus('Synkroniseret i skyen', 'ok');
+        }
+      })
+      .subscribe(status=>{
+        if(status==='CHANNEL_ERROR' || status==='TIMED_OUT') setCloudStatus('Forbindelsen til skyen er afbrudt', 'blocked');
+      });
+    return true;
+  }catch(err){
+    console.error('Supabase kunne ikke startes', err);
+    cloudEnabled = false;
+    setCloudStatus('Skyfejl – gemmer lokalt', 'blocked');
+    return false;
   }
 }
 
-async function storageSet(key, value){
-  let usedRemote = false;
-  try{
-    if(window.storage){
-      await window.storage.set(key, value, false);
-      usedRemote = true;
-    }
-  }catch(e){ /* fall through to localStorage */ }
-  try{
-    localStorage.setItem('gentofteNights_'+key, value);
-  }catch(e){ /* private browsing or storage disabled — nothing more we can do */ }
-  return usedRemote;
-}
-
-async function loadGroups(){
-  try{
-    const raw = await storageGet('groups');
-    if(raw){
-      const saved = JSON.parse(raw);
-      if(Array.isArray(saved) && saved.length===4){
-        saved.forEach((s,i)=>{ if(s && s.name) groups[i].name = s.name; });
-      }
-    }
-  }catch(e){
-    // no saved groups yet — keep defaults
+async function persistSharedState(){
+  if(applyingRemoteState) return;
+  const state = getSharedState();
+  saveLocalFallback();
+  if(!cloudEnabled || !supabaseClient) return;
+  setCloudStatus('Gemmer…', 'warn');
+  const {error} = await supabaseClient.from(CLOUD_TABLE)
+    .update({state, updated_at:new Date().toISOString()})
+    .eq('id', CLOUD_ROW_ID);
+  if(error){
+    console.error('Kunne ikke gemme i Supabase', error);
+    setCloudStatus('Skyfejl – gemt lokalt', 'blocked');
+  }else{
+    setCloudStatus('Synkroniseret i skyen', 'ok');
   }
 }
+
+async function loadGroups(){ /* groups are part of the shared state */ }
 
 function saveGroups(){
   clearTimeout(saveGroupsTimeout);
-  saveGroupsTimeout = setTimeout(async ()=>{
-    try{
-      await storageSet('groups', JSON.stringify(groups));
-    }catch(e){
-      console.error('Kunne ikke gemme gruppenavne', e);
-    }
-  }, 350);
+  saveGroupsTimeout = setTimeout(persistSharedState, 350);
 }
 
 async function loadEventsState(){
-  try{
-    const raw = await storageGet('appState');
-    if(raw){
-      const saved = JSON.parse(raw);
-      if(saved && Array.isArray(saved.events)){
-        events = saved.events;
-        venueSubmissions = Array.isArray(saved.venueSubmissions) ? saved.venueSubmissions : [];
-        if(typeof saved.nextId === 'number') nextId = saved.nextId;
-      }
-      if(saved && Array.isArray(saved.members) && saved.members.length){
-        members = saved.members;
-      }
-      if(saved && typeof saved.nextMemberId === 'number') nextMemberId = saved.nextMemberId;
-      if(saved && saved.currentUser) currentUser = saved.currentUser;
-      if(saved && Array.isArray(saved.venueTypes) && saved.venueTypes.length){
-        venueTypes = saved.venueTypes;
-      }
-      // make sure newly introduced default types show up even for people with older saved data
-      ["Café","Udendørs"].forEach(t=>{ if(!venueTypes.includes(t)) venueTypes.push(t); });
-      if(saved && Array.isArray(saved.knownVenues) && saved.knownVenues.length){
-        knownVenues = saved.knownVenues;
-      }
-      if(saved && Array.isArray(saved.eventIdeas)){
-        eventIdeas = saved.eventIdeas;
-      }
-    }
-  }catch(e){
-    // no saved state yet — keep defaults
-  }
-  saveEventsState();
+  loadLocalFallback();
+  await initCloud();
 }
 
 function saveEventsState(){
   clearTimeout(saveEventsTimeout);
-  saveEventsTimeout = setTimeout(async ()=>{
-    try{
-      await storageSet('appState', JSON.stringify({events, venueSubmissions, nextId, members, nextMemberId, currentUser, venueTypes, knownVenues, eventIdeas}));
-    }catch(e){
-      console.error('Kunne ikke gemme data', e);
-    }
-  }, 350);
+  saveEventsTimeout = setTimeout(persistSharedState, 350);
+}
+
+function saveLocalSession(){
+  try{
+    if(currentUser) localStorage.setItem('gentofteNights_currentUserId', String(currentUser.id));
+    else localStorage.removeItem('gentofteNights_currentUserId');
+  }catch(e){}
+}
+
+function restoreLocalSession(){
+  try{
+    const id = Number(localStorage.getItem('gentofteNights_currentUserId'));
+    currentUser = id ? (members.find(m=>m.id===id) || null) : null;
+  }catch(e){ currentUser = null; }
+}
+
+async function hashPassword(password){
+  const bytes = new TextEncoder().encode(password);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,'0')).join('');
 }
 
 const maleNames = ["Mikkel","Jonas","Frederik","Christian","Anders","Mads","Lucas","Oliver","William","Emil","Victor","Magnus","Nikolaj","Simon","Rasmus","Kasper","Alexander","Sebastian","Andreas","Tobias","Malthe","Villads","Jacob","Marcus","Benjamin","Gustav","Carl","August","Valdemar","Elias","Noah","Oscar","Aksel","Storm","Bertram","Karl","Anton","Theo","Felix","Aske","Bjørn","Christoffer","Daniel","Filip","Henrik","Jesper","Kristian","Lasse","Martin","Peter"];
@@ -776,7 +847,7 @@ function closeLoginModal(){
   document.getElementById('login-modal').classList.remove('open');
 }
 
-function submitMembership(){
+async function submitMembership(){
   const name = document.getElementById('m-name').value.trim();
   const groupId = parseInt(document.getElementById('m-group').value);
   const password = document.getElementById('m-password').value;
@@ -795,7 +866,7 @@ function submitMembership(){
   const newMember = {
     id: nextMemberId++,
     name,
-    password,
+    passwordHash: await hashPassword(password),
     gender: "dreng", // unknown from form; default, not shown to guests
     age: 18,
     approvals: 0,
@@ -804,6 +875,7 @@ function submitMembership(){
   };
   members.push(newMember);
   currentUser = newMember;
+  saveLocalSession();
   closeMembershipModal();
   renderGroupCards();
   renderAdminMembers();
@@ -816,19 +888,22 @@ function submitMembership(){
   alert(`Tak ${name}! Din ansøgning afventer godkendelse fra 5 medlemmer. Du er logget ind og kan allerede nu trykke "Jeg kommer" på arrangementer.`);
 }
 
-function submitLogin(){
+async function submitLogin(){
   const name = document.getElementById('l-name').value.trim();
   const password = document.getElementById('l-password').value;
   if(!name || !password){
     alert("Udfyld både navn og adgangskode.");
     return;
   }
-  const match = members.find(m => m.name.toLowerCase()===name.toLowerCase() && m.password === password);
+  const passwordHash = await hashPassword(password);
+  const match = members.find(m => m.name.toLowerCase()===name.toLowerCase() && (m.passwordHash === passwordHash || m.password === password));
   if(!match){
     alert("Forkert navn eller adgangskode.");
     return;
   }
   currentUser = match;
+  if(!match.passwordHash){ match.passwordHash = passwordHash; delete match.password; }
+  saveLocalSession();
   closeLoginModal();
   renderLoginState();
   renderEvents();
@@ -839,6 +914,7 @@ function submitLogin(){
 
 function logout(){
   currentUser = null;
+  saveLocalSession();
   renderLoginState();
   renderEvents();
   renderPendingMembersList();
@@ -1687,21 +1763,8 @@ function reassignGroup(memberId, newGroupId){
 async function init(){
   await loadGroups();
   await loadEventsState();
-  renderVenueTypeSelect();
-  renderVenueTypesList();
-  renderKnownVenues();
-  renderCalendar();
-  renderEvents();
-  renderVenueSubmissions();
-  renderAdminEvents();
-  renderApprovedEventsAdmin();
-  renderEventIdeas();
-  renderGroupCards();
-  renderAdminMembers();
-  renderAdminStats();
-  renderPendingMembersList();
-  renderApprovedMembersList();
-  renderLoginState();
+  restoreLocalSession();
+  renderAll();
 }
 init();
 </script>
